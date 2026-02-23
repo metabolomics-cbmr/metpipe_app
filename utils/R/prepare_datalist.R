@@ -19,9 +19,15 @@ prepare_datalist <-
             type.to.remove = c("Met", "CA")
   ){
 
+    # Ensure required identifier columns exist even if upstream files omit mz/rt
+    if (!"mz" %in% colnames(peaks)) peaks$mz <- NA_real_
+    if (!"rt" %in% colnames(peaks)) peaks$rt <- NA_real_
+    # Reorder to mz, rt, Identity, then all sample columns to keep downstream code stable
+    peaks <- peaks %>% select(mz, rt, Identity, dplyr::everything())
+
     peaks.temp <-
       peaks %>%
-      mutate( peaks.type = ifelse( grepl("^[0-9][0-9]", substr(Identity, 1, 3)), "IS", ""))
+      mutate( peaks.type = ifelse( grepl("^[0-9][0-9]\\.", substr(Identity, 1, 3)), "IS", ""))
 
     peaktable <-
       peaks.temp %>%
@@ -47,24 +53,30 @@ prepare_datalist <-
       paste0(sample.info$Sample.name, sample.pattern)
 
     data <-
-      data.frame(t(peaktable[, sample.names]))
+      data.frame(t(peaktable[, sample.names, drop = FALSE]))
 
     rownames(data) <- sample.info$Sample.name
     colnames(data) <- feature.info$Identity
 
-    feature.info.istd <-
-      extract_feature_info( files = peaktable.IS,
-                            mz_col_nr = 1,
-                            rt_col_nr = 2,
-                            identity_col_nr = 3)
+    if (nrow(peaktable.IS) > 0) {
+      feature.info.istd <-
+        extract_feature_info( files = peaktable.IS,
+                              mz_col_nr = 1,
+                              rt_col_nr = 2,
+                              identity_col_nr = 3)
 
-    rownames(feature.info.istd) <- feature.info.istd$m_name
+      rownames(feature.info.istd) <- feature.info.istd$m_name
 
-    data.istd <-
-      data.frame(t(peaktable.IS[, sample.names]))
+      data.istd <-
+        data.frame(t(peaktable.IS[, sample.names, drop = FALSE]))
 
-    rownames(data.istd) <- sample.info$Sample.name
-    colnames(data.istd) <- feature.info.istd$Identity
+      rownames(data.istd) <- sample.info$Sample.name
+      colnames(data.istd) <- feature.info.istd$Identity
+    } else {
+      feature.info.istd <- feature.info[0, , drop = FALSE]
+      data.istd <- data.frame(matrix(nrow = length(sample.names), ncol = 0))
+      rownames(data.istd) <- sample.info$Sample.name
+    }
 
     ### Remove certain sample type
     index <- !sample.info$Sample.type %in% type.to.remove

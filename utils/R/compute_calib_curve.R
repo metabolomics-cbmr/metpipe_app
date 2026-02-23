@@ -2,7 +2,6 @@
 #'
 #' @description Provides an overview table for the time and scope conditions of
 #'     a data set
-#'
 #' @param dat A data set object
 #' @param id Scope (e.g., country codes or individual IDs)
 #' @param time Time (e.g., time periods are given by years, months, ...)
@@ -29,7 +28,9 @@ compute_calib_curve <-
             concentration.file = NULL,
             dilution.nr = NULL,
             k = NULL, # If specify k, it should be a vector, each row indicates one identity and its k
-            choose.normalizer = FALSE
+            choose.normalizer = FALSE,
+            model_type = "gam",
+            weight_type = "none" # none, w1x, w1x2
     ){
 
     #library(tidyverse)
@@ -71,6 +72,54 @@ compute_calib_curve <-
       mutate( Rep = row_number()) %>%
       ungroup()
 
+    calc_dev <- function(y, yhat) {
+      if (all(is.na(yhat))) return(NA_real_)
+      sst <- sum((y - mean(y, na.rm = TRUE))^2, na.rm = TRUE)
+      sse <- sum((y - yhat)^2, na.rm = TRUE)
+      if (sst == 0) return(NA_real_)
+      1 - sse/sst
+    }
+
+    get_weights <- function(df, wt_type) {
+      if (wt_type == "none") return(rep(1, nrow(df)))
+      pos <- df$Concentration[df$Concentration > 0]
+      if (length(pos) == 0) return(rep(1, nrow(df)))
+      eps <- min(pos, na.rm = TRUE) / 10
+      denom <- pmax(df$Concentration, eps)
+      if (wt_type == "w1x") return(1/denom)
+      if (wt_type == "w1x2") return(1/(denom^2))
+      rep(1, nrow(df))
+    }
+
+    fit_model <- function(df, k_val, wt_type, m_type) {
+      w <- get_weights(df, wt_type)
+
+      if (m_type == "log_log") {
+        df_fit <- df %>% filter(Concentration > 0, Intensity > 0)
+        w <- get_weights(df_fit, wt_type)
+        if (nrow(df_fit) < 3) return(NULL)
+        return(lm(log(Intensity) ~ log(Concentration), data = df_fit, weights = w))
+      }
+
+      if (m_type == "gam") {
+        k_use <- k_val
+        if (is.na(k_use) || k_use <= 0) k_use <- min(10, max(3, length(unique(df$Concentration))))
+        return(mgcv::gam(Intensity ~ s(Concentration, k = k_use), data = df, method = "REML", weights = w))
+      }
+
+      if (m_type == "linear") {
+        return(lm(Intensity ~ Concentration, data = df, weights = w))
+      }
+      if (m_type == "quadratic") {
+        return(lm(Intensity ~ poly(Concentration, 2, raw = TRUE), data = df, weights = w))
+      }
+      if (m_type == "cubic") {
+        return(lm(Intensity ~ poly(Concentration, 3, raw = TRUE), data = df, weights = w))
+      }
+
+      return(mgcv::gam(Intensity ~ s(Concentration, k = k_val), data = df, method = "REML", weights = w))
+    }
+
     mods <- list()
     devis <- data.frame()
     ids <- unique(data$Identity)
@@ -93,37 +142,49 @@ compute_calib_curve <-
                          d <- data[data$Normalizer == x, ]
                          k.i.x <- k[i, x]
 
-                         mod <- NULL
-                         repeatn <- 1
-                         while( is.null(mod) && repeatn <= 50 && k.i.x > 0) {
-                           # print(repeatn)
-                           # print(k.i.x)
-                           repeatn <- repeatn + 1
-                           try(
-                             mod <- mgcv::gam( Intensity ~ s(Concentration, k = k.i.x),
-                                               data = d, method = "REML")
-                           )
-                           k.i.x <- k.i.x - 1
+                         if (model_type == "gam") {
+                           mod <- NULL
+                           repeatn <- 1
+                           while( is.null(mod) && repeatn <= 50 && k.i.x > 0) {
+                             repeatn <- repeatn + 1
+                             try(
+                               mod <- fit_model(d, k.i.x, weight_type, model_type)
+                             )
+                             k.i.x <- k.i.x - 1
+                           }
+                         } else {
+                           mod <- fit_model(d, k.i.x, weight_type, model_type)
                          }
 
                          return(mod)
-                         # mod <- mgcv::gam( Intensity ~ s(Concentration, k = k.i),
-                         #                   data = d, method = "REML")
                        },
                        data = data.i)
 
       names(mod.i) <- norms
 
       k.i <- t(sapply(mod.i, function(x){
-        length(x$coefficients)
+        if (is.null(x)) return(NA_real_)
+        if (inherits(x, "gam")) {
+          length(x$coefficients)
+        } else {
+          length(coef(x))
+        }
       }))
 
       k[i, ] <- k.i
 
-      devi <- t(sapply(mod.i, function(x){
-                                a <- summary(x)
-                                b <- a$dev.expl
-
+      devi <- t(sapply(seq_along(mod.i), function(idx){
+                                m <- mod.i[[idx]]
+                                if (is.null(m) || is.null(m$model)) return(NA_real_)
+                                dfm <- m$model
+                                if (model_type == "log_log") {
+                                  y <- dfm$Intensity
+                                  yhat <- exp(predict(m, newdata = dfm))
+                                } else {
+                                  y <- dfm$Intensity
+                                  yhat <- fitted(m)
+                                }
+                                b <- calc_dev(y, yhat)
                                 return(b)
                             })) %>% as.data.frame()
 
@@ -132,7 +193,9 @@ compute_calib_curve <-
     }
 
     names(mods) <- ids
-    rownames(devis) <- ids
+    if (!is.null(dim(devis)) && nrow(devis) == length(ids)) {
+      rownames(devis) <- ids
+    }
 
     # Output the whole grid of k
     k.w <-
@@ -140,8 +203,8 @@ compute_calib_curve <-
       as.data.frame()
 
     result <- list( mods = mods,
-                    k = k.w,
-                    devis = devis)
+            k = k.w,
+            devis = devis)
 
     if (choose.normalizer == TRUE){
 
@@ -161,6 +224,8 @@ compute_calib_curve <-
     data.split <- lapply(data.split, function(x){ split(x, f = x$Normalizer) })
 
     result$data <- data.split
+    result$model_type <- model_type
+    result$weight_type <- weight_type
     return(result)
 
   }
@@ -186,19 +251,43 @@ choose_normalizer_from_calibration <-
             selection = NULL # if not null, should be a matrix with same dimension as devis, values are TRUE or FALSE indicating force selection
     ){
 
+    # Guard against empty inputs
+    if (is.null(devis) || is.null(mods) || length(mods) == 0 || nrow(devis) == 0 || ncol(devis) == 0) {
+      return(list(mods = mods, normalizer = data.frame()))
+    }
+
+    # Normalize selection to a logical matrix aligned to devis
+    if (is.null(selection)) {
+      selection <- matrix(FALSE, nrow = nrow(devis), ncol = ncol(devis))
+    } else if (!is.matrix(selection)) {
+      selection <- as.matrix(selection)
+    }
+    if (nrow(selection) != nrow(devis) || ncol(selection) != ncol(devis)) {
+      selection <- matrix(FALSE, nrow = nrow(devis), ncol = ncol(devis))
+    }
+    rownames(selection) <- rownames(devis)
+    colnames(selection) <- colnames(devis)
+
     devi.max.ind <-
       sapply(1:nrow(devis),
              function(x){
                sel <- which(selection[x, ] == TRUE)
                if (length(sel) == 0){
-                  which.max(devis[x, ])
+                  devi.row <- as.numeric(devis[x, ])
+                  if (all(is.na(devi.row))) return(1)
+                  which.min(devi.row)
                } else {
                   sel
                }
          })
 
     devi.max <-
-      sapply(1:nrow(devis), function(x){ devis[x, devi.max.ind[x]]})
+      sapply(1:nrow(devis), function(x){
+        devi.row <- as.numeric(devis[x, ])
+        idx <- devi.max.ind[x]
+        if (is.na(idx)) return(NA_real_)
+        devi.row[idx]
+      })
 
     k.choose <-
       sapply(1:nrow(k), function(x){ k[x , devi.max.ind[x]] })

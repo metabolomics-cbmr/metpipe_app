@@ -1,199 +1,62 @@
+map_met_info_server <- function(id) {
+  moduleServer(id, function(input, output, session) {
 
-#####--------------------------- In house library ------------------------ #####
+    output$download_met_map_example <- downloadHandler(
+      filename = function() {
+        paste("Example_02_00_met_mapping", "xlsx", sep = ".")
+      },
+      content = function(file) {
+        file.copy("example_data/Example_02_00_met_mapping.xlsx", file)
+      }
+    )
 
-output$download_all_compounds <- downloadHandler(
-  filename = function() {
-    paste0("All_compounds_", Sys.Date(), ".xlsx")
-  },
-  
-  content = function(file) {
-    files <- list.files("example_data/library/", full.names = TRUE)
-    file.copy(files[grep("All_compounds_", files)[1]], file)
-  }
-  
-)
+    observeEvent(input$met_list_input, {
+      req(input$met_list_input$datapath)
+      df <- tryCatch(readxl::read_excel(input$met_list_input$datapath), error = function(e) NULL)
+      if (is.null(df)) return(NULL)
+      vals$met_input <- df
+      cols <- names(df)
+      updateSelectInput(session, "met_name_col", choices = cols, selected = cols[1])
+    })
 
-output$download_rp_library <- downloadHandler(
-  filename = function() {
-    paste0("RP_library_", Sys.Date(), ".xlsx")
-  },
-  
-  content = function(file) {
-    files <- list.files("example_data/library/", full.names = TRUE)
-    file.copy(files[grep("RP_library_", files)[1]], file)
-  }
-  
-)
+    observeEvent(input$map_met_info, {
+      withBusyIndicatorServer(session$ns("map_met_info"), {
+        req(vals$met_input)
+        name_col <- input$met_name_col
+        if (is.null(name_col) || !nzchar(name_col)) name_col <- names(vals$met_input)[1]
+        mapped <- tryCatch(
+          map_metabolite_info(
+            input_file = vals$met_input,
+            name_col = name_col,
+            path_output = NULL
+          ),
+          error = function(e) {
+            msg <- conditionMessage(e)
+            calls <- paste(capture.output(traceback()), collapse = "\n")
+            message("map_metabolite_info error: ", msg, "\n", calls)
+            showNotification(paste("Mapping failed:", msg), type = "error", duration = NULL)
+            return(NULL)
+          }
+        )
+        req(!is.null(mapped))
+        vals$met_mapped <- mapped
+      })
+    })
 
-output$download_lip_library <- downloadHandler(
-  filename = function() {
-    paste0("LIP_library_", Sys.Date(), ".xlsx")
-  },
-  
-  content = function(file) {
-    files <- list.files("example_data/library/", full.names = TRUE)
-    file.copy(files[grep("LIP_library_", files)[1]], file)
-  }
-  
-)
+    output$met_map_table <- renderDataTable({
+      req(vals$met_mapped)
+      datatable(vals$met_mapped)
+    })
 
-output$download_hilic_library <- downloadHandler(
-  filename = function() {
-    paste0("HILIC_library_", Sys.Date(), ".xlsx")
-  },
-  
-  content = function(file) {
-    files <- list.files("example_data/library/", full.names = TRUE)
-    file.copy(files[grep("HILIC_library_", files)[1]], file)
-  }
-  
-)
+    output$download_mapped_met <- downloadHandler(
+      filename = function() {
+        paste0("mapped_metabolites_", Sys.Date(), ".xlsx")
+      },
+      content = function(file) {
+        req(vals$met_mapped)
+        openxlsx::write.xlsx(vals$met_mapped, file)
+      }
+    )
 
-output$download_hilic2_library <- downloadHandler(
-  filename = function() {
-    paste0("HILIC2_library_", Sys.Date(), ".xlsx")
-  },
-  
-  content = function(file) {
-    files <- list.files("example_data/library/", full.names = TRUE)
-    file.copy(files[grep("HILIC2_library_", files)[1]], file)
-  }
-  
-)
-
-output$download_gc_library <- downloadHandler(
-  filename = function() {
-    paste0("GC_library_", Sys.Date(), ".xlsx")
-  },
-  
-  content = function(file) {
-    files <- list.files("example_data/library/", full.names = TRUE)
-    file.copy(files[grep("GC_library_", files)[1]], file)
-  }
-  
-)
-
-output$download_match_library_example <- downloadHandler(
-  filename = function() {
-    paste("Example_Match_library", "xlsx", sep = ".")
-  },
-  
-  content = function(file) {
-    file.copy("example_data/Example_02_00_RP_library.xlsx", file)
-  }
-  
-)
-
-observeEvent(input$match_peaklist_library_id, {
-  withBusyIndicatorServer("match_peaklist_library_id",{
-    
-  lib <- readRDS("example_data/library/library.MS1.rds")
-  
-  matched.list <-
-    match_library_id( peaklist = input$peak_table_input$datapath,
-                      lib = lib[[input$choose_library]]) 
-
-  vals$peaklist <- matched.list
-  vals$match_output_tbl$pos <- matched.list$pos
-  vals$match_output_tbl$neg <- matched.list$neg  
   })
-})
-
-observeEvent(input$match_peaklist_library_rtmz, {
-  withBusyIndicatorServer("match_peaklist_library_rtmz",{
-    
-    lib <- readRDS("example_data/library/library.MS1.rds")
-    
-    sheets <- openxlsx::getSheetNames(input$peak_table_input$datapath)
-    
-    matched.list <- list()
-    if ("POS" %in% sheets){
-      
-      input.pos <- openxlsx::read.xlsx(input$peak_table_input$datapath, sheet = "POS")
-      lib.pos <- lib[[input$choose_library]]$pos
-      
-      matched.list$pos <- 
-        match_library( feature_info = input.pos,
-                       rt_tolerance = input$rt_tolerance,
-                       mz_tolerance = input$mz_tolerance,
-                       library_file = lib.pos)
-      
-    } else {
-      
-      matched.list$pos <- data.frame()
-      
-    }
-    
-    if ("NEG" %in% sheets){
-      
-      input.neg <- openxlsx::read.xlsx(input$peak_table_input$datapath, sheet = "NEG")
-      lib.neg <- lib[[input$choose_library]]$neg
-      
-      matched.list$neg <- 
-        match_library( feature_info = input.neg,
-                       rt_tolerance = input$rt_tolerance,
-                       mz_tolerance = input$mz_tolerance,
-                       library_file = lib.neg)
-      
-    } else {
-      
-      matched.list$neg <- data.frame()
-      
-    }
-    
-    vals$peaklist <- matched.list
-    vals$match_output_tbl$pos <- matched.list$pos
-    vals$match_output_tbl$neg <- matched.list$neg
-    
-  })
-})
-
-output$download_matched_table <- downloadHandler(
-  filename = function() {
-    paste("Matched_peaktable", "xlsx", sep = ".")
-  },
-  
-  content = function(file) {
-    
-    wb <- createWorkbook()
-    
-    addWorksheet(wb, "POS")
-    writeData(wb, "POS", vals$peaklist$pos)
-    
-    addWorksheet(wb, "NEG")
-    writeData(wb, "NEG", vals$peaklist$neg)
-    
-    saveWorkbook(wb, file)
-
-  }
-  
-)
-
-observeEvent(input$show_all_compounds, {
-  withBusyIndicatorServer("show_all_compounds",{
-    
-    all.compounds <- readRDS("example_data/library/all.compounds.rds")
-    
-    vals$match_output_tbl$met <- all.compounds$met
-    vals$match_output_tbl$lip <- all.compounds$lip
-    
-  })
-})
-
-output$match_output_tbl_met <- renderDataTable({
-  
-  if (!is.null(vals$match_output_tbl$met)){
-    tbl <- vals$match_output_tbl$met
-    datatable(tbl)
-  }
-  
-})
-
-output$match_output_tbl_lip <- renderDataTable({
-
-  if (!is.null(vals$match_output_tbl$lip)){
-    tbl <- vals$match_output_tbl$lip
-    datatable(tbl)
-  }
-  
-})
+}

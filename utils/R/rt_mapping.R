@@ -14,20 +14,16 @@
 #' @importFrom dplyr "%>%" rename mutate arrange select
 
 rt_mapping <-
-  function( ref.file){
+  function(ref.file){
 
-    #library(tidyverse)
-
-    ##### Import
-
-    ### Reference files
     ref <-
       openxlsx::read.xlsx(ref.file, sheet = 1) %>%
       dplyr::rename(RT.old = 1,
-             RT.new = 2) %>%
+                    RT.new = 2) %>%
       mutate(RT.old = as.numeric(RT.old),
-             RT.new = as.numeric(RT.new) )%>%
-      arrange(RT.old)
+             RT.new = as.numeric(RT.new)) %>%
+      arrange(RT.old) %>%
+      mutate(pair = seq_len(n()))
 
     return(ref)
   }
@@ -52,54 +48,49 @@ rt_mapping_predict <-
             ref = NULL,
             curve_type = "cubic"){
 
-    #library(tidyverse)
+    # Use rows with both RT.old and RT.new for model fit
+    if (!"pair" %in% names(ref)) {
+      ref$pair <- seq_len(nrow(ref))
+    }
+    ref <- ref %>% arrange(RT.old)
+    fit_data <- ref %>% filter(!is.na(RT.old), !is.na(RT.new))
+    if (nrow(fit_data) == 0) stop("No rows with both RT.old and RT.new available for fitting")
 
-    ### Files to predict
-    pred.input <-
-      openxlsx::read.xlsx(ref.file, sheet = 2, skipEmptyRows = FALSE) %>%
-      rename(RT.to.pred = 1)
+    if (curve_type == "gam") {
+      k_val <- min(10, max(3, length(unique(fit_data$RT.old))))
+      fit <- mgcv::gam(RT.new ~ s(RT.old, bs = "cs", k = k_val), data = fit_data, method = "REML")
+      predict_fun <- function(x) predict(fit, newdata = data.frame(RT.old = x), type = "response")
+    } else {
+      fit <- pracma::ppfit(fit_data$RT.old,
+                           fit_data$RT.new,
+                           xi = fit_data$RT.old,
+                           method = curve_type)
+      predict_fun <- function(x) pracma::ppval(fit, x)
+    }
 
-    ##### Fit on matched features
-    ref <-
-      ref %>%
-      arrange(RT.old)
+    # Identify rows needing prediction: missing RT.new but have RT.old
+    pred_idx <- which(is.na(ref$RT.new) & !is.na(ref$RT.old))
+    ref$Predicted <- FALSE
 
-    fit <- pracma::ppfit(ref$RT.old,
-                         ref$RT.new,
-                         xi = ref$RT.old,
-                         method = curve_type)
+    if (length(pred_idx) > 0) {
+      x_pred <- ref$RT.old[pred_idx]
+      pred <- predict_fun(x_pred)
 
-    ##### Prediction
+      # Out-of-range linear extrapolation fallback
+      out.range <- Hmisc::approxExtrap(fit_data$RT.old,
+                                       fit_data$RT.new,
+                                       x_pred,
+                                       method = "linear",
+                                       rule = 2,
+                                       ties = mean,
+                                       na.rm = FALSE)
 
-    ### Impute -99 for missings
-    pred.input$RT.to.pred <-
-      ifelse(is.na(pred.input$RT.to.pred), -99, pred.input$RT.to.pred)
+      pred <- ifelse(is.na(pred), out.range$y, pred)
+      ref$RT.new[pred_idx] <- pred
+      ref$Predicted[pred_idx] <- TRUE
+    }
 
-    pred <- pracma::ppval(fit, pred.input$RT.to.pred)
+    ref$diff <- ref$RT.new - ref$RT.old
 
-    ### Out of range part
-    out.range <- Hmisc::approxExtrap(ref$RT.old,
-                                     ref$RT.new,
-                                     pred.input$RT.to.pred,
-                                     method = "linear",
-                                     rule = 2,
-                                     ties = mean,
-                                     na.rm = FALSE)
-
-    result <-
-      cbind(pred.input,
-            RT.predicted = pred,
-            RT.out.range = out.range$y) %>%
-      # data.frame( RT.to.pred = pred.input$RT.to.pred,
-      #             RT.predicted = pred,
-      #             RT.out.range = out.range$y) %>%
-      mutate( RT.to.pred = if_else(RT.to.pred == -99, as.numeric(NA), RT.to.pred),
-              RT.predicted = if_else(is.na(RT.predicted), RT.out.range, RT.predicted),
-              RT.predicted = if_else(is.na(RT.to.pred), as.numeric(NA), RT.predicted),
-              diff = RT.predicted - RT.to.pred) %>%
-      select(-RT.out.range)
-
-    #openxlsx::write.xlsx(new, "Predicted_RT.xlsx")
-
-    return(result)
+    return(ref)
   }

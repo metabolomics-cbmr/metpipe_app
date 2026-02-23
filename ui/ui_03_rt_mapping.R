@@ -1,112 +1,99 @@
-tabPanel("RT mapping",
+rt_mapping_ui <- function(id) {
+  ns <- NS(id)
 
-  sidebarLayout(
-    sidebarPanel( width = 3,
-      tags$span(style="color:#72bcd4;font-size:18px", "Upload"),
+  tabPanel("RT mapping",
+
+    sidebarLayout(
+      sidebarPanel( width = 3,
+        tags$span(style="color:#72bcd4;font-size:18px", "Upload"),
+        
+        br(),
+        br(),    
+        
+        downloadButton(ns("download_rt_mapping_example"), "Download example"),
+        
+        br(),
+        br(),
+        
+        fileInput(ns("rt_mapping_input"), "Retention time mappping file (required):",
+                  accept = ".xlsx"
+        ),
       
-      br(),
-      br(),    
-      
-      downloadButton("download_rt_mapping_example", "Download example"),
-      
-      br(),
-      br(),
-      
-      fileInput("rt_mapping_input", "Retention time mappping file (required):",
-                accept = ".xlsx"
+        br(),
+        br(),
+        
+        tags$span(style="color:#72bcd4;font-size:18px", "Calculate RT mapping"),
+        
+        br(),
+        br(),
+        
+        radioButtons(ns("rt_mapping_method"), "Choose curve type",
+                     choices = c("Linear"                = "linear",
+                                 "Non-linear (cubic)"    = "cubic",
+                                 "GAM (smooth spline)"   = "gam"
+                     ),
+                     selected = "cubic"), 
+        
+        #numericInput(ns("corr_thres"), "Correlation threshold", 0.5, min = 0, max = 1),
+        #numericInput(ns("mz_tolerance_rtm"), "m/z tolerance", 0.01, min = 0, max = 1),
+        textInput(ns("rt_unit"), "Unit of retention time", value = "min"),
+        
+        br(),    
+        br(), 
+        
+        withBusyIndicatorUI(
+          actionButton(ns("calc_rt_mapping"),
+                       "Calculate RT mapping",
+                       class = "btn-primary")
+        ),
+        
+        br(),
+        
+        downloadButton(ns("download_rt_mapping"), "Download RT mapping")
+        
       ),
-    
-      br(),
-      br(),
-      
-      tags$span(style="color:#72bcd4;font-size:18px", "Calculate RT mapping"),
-      
-      br(),
-      br(),
-      
-      radioButtons("rt_mapping_method", "Choose curve type",
-                   choices = c("Linear"         = "linear",
-                               "Non-linear"     = "cubic"
-                   ),
-                   selected = "cubic"), 
-      
-      #numericInput("corr_thres", "Correlation threshold", 0.5, min = 0, max = 1),
-      #numericInput("mz_tolerance_rtm", "m/z tolerance", 0.01, min = 0, max = 1),
-      textInput("rt_unit", "Unit of retention time", value = "min"),
-      
-      br(),    
-      br(), 
-      
-      withBusyIndicatorUI(
-        actionButton("calc_rt_pairs",
-                     "Calculate retention time pairs",
-                     class = "btn-primary")
-      ),
-      
-      br(),
-      br(),
-      
-      withBusyIndicatorUI(
-        actionButton("calc_rt_mapping",
-                     "Calculate RT mapping",
-                     class = "btn-primary")
-      ),
-      
-      br(),
-      
-      downloadButton("download_rt_mapping", "Download RT mapping")
-      
-    ),
-   
-    mainPanel(
+     
+      mainPanel(
 
-      h4("Retention time mappping file: "),
-      helpText(" "),
-      helpText("Consist of 2 sheets (Method 1) or 3 sheets (Method 2)"),
-      helpText("Method 1:"),
-      helpText("- Sheet 1: two columns of retention time from analytical method a and b, columm 'Identity' is optional"),
-      helpText("- Sheet 2: one column of retention time to predict from analytical method a, columm 'Identity' is optional"),
-      helpText("Retention time in analytical method b will be predicted"),
-      helpText(" "),
-      helpText("Method 2:"),
-      helpText("- Sheet 1: peaktable from analytical method a, the first 3 columns are - retention time, m/z, identity. Samples start from 4th column"),
-      helpText("- Sheet 2: peaktable from analytical method b, same format as Sheet 1"),
-      helpText("- Sheet 3: one column of retention time to predict from analytical method a, columm 'Identity' is optional"),
-      helpText("Retention time pairs from analytical method a and b will be selected based on m/z difference and correlation"),
-      helpText("Then using the RT pairs as reference, retention time in analytical method b will be predicted"),
-      
-      br(),
+        h3("RT mapping"),
+        helpText("This module allows you to fit a curve to map retention times from one batch to another, or from one LC method to another, based on a set of known RT pairs."),
 
-      fluidRow(
-        column(8,
-               
-               br(),
-               br(),
-               br(),
-               br(),
-               br(),
-               br(),
-               
-               plotlyOutput("rt_mapping_plotly", height="600px", width="800px"),
 
-        )
-      ),
-      
-      br(),
-      
-      fluidRow(
+        h4("Retention time mapping file: "),
+        helpText("Single-sheet Excel: first column = RT old, second column = RT new. Any additional columns are kept in the output."),
+        helpText("Rows with both RT old and RT new are used to fit the mapping curve."),
+        helpText("Rows with missing RT new (but present RT old) are predicted; predicted rows are flagged."),
 
-         verbatimTextOutput("selection_rtm"),
-         actionButton("delete_rtm","Delete", style = "display:inline-block;"),
-         actionButton("clear_rtm","Clear", style = "display:inline-block;"),
-         actionButton("reset_rtm","Reset", style = "display:inline-block;")
+        helpText("Use box/lasso select on the plot to choose points, then click 'Remove selected pairs' to refit without them. 'Reset pairs' restores all points."),
+        
+        br(),
 
-      ),
-      
-      br(),
-      
-      dataTableOutput("rt_mapping_table")
-      
+        fluidRow(
+           column(8,
+                 
+             br(),
+             br(),
+             br(),
+             br(),
+             br(),
+             br(),
+
+             fluidRow(
+               column(6, actionButton(ns("remove_pairs"), "Remove selected pairs", class = "btn-warning")),
+               column(6, actionButton(ns("reset_pairs"), "Reset pairs", class = "btn-default"))
+             ),
+             br(),
+                 
+             plotlyOutput(ns("rt_mapping_plotly"), height="600px", width="800px"),
+
+           )
+         ),
+
+         br(),
+        
+        dataTableOutput(ns("rt_mapping_table"))
+        
+      )
     )
   )
-)
+}

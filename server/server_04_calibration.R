@@ -1,3 +1,5 @@
+calibration_server <- function(id) {
+  moduleServer(id, function(input, output, session) {
 
 #####--------------------------- Generate sample lsit -------------------- #####
 
@@ -13,7 +15,7 @@ output$download_calibration_example <- downloadHandler(
 )
 
 observeEvent(input$calc_calib_curve, {
-  withBusyIndicatorServer("calc_calib_curve",{
+  withBusyIndicatorServer(session$ns("calc_calib_curve"),{
     
   # Import
   file <- input$calibration_input$datapath
@@ -77,17 +79,31 @@ observeEvent(input$calc_calib_curve, {
   } 
   
   # Compute calibration curve
-  result <- 
+  result <- tryCatch({
     compute_calib_curve( raw.file = x.norm,
                          concentration.file = cont,
                          dilution.nr = input$dilution_nr,
                          k = NULL, # If specify k, it should be a vector and each element indicates the smoothness of each curve. e.g. c(5,5,6)
-                         choose.normalizer = FALSE
+                         choose.normalizer = FALSE,
+                         model_type = input$calib_model_type,
+                         weight_type = input$calib_weight_type
     )
+  }, error = function(e) {
+    msg <- paste("Calibration error:", conditionMessage(e))
+    showNotification(msg, type = "error", duration = NULL)
+    message(msg)
+    print(e)
+    stop(e)
+  })
   
   vals$calibration$result <- result
+  vals$calibration$model_type <- input$calib_model_type
+  vals$calibration$weight_type <- input$calib_weight_type
 
   ## Choose best model
+  model_type <- vals$calibration$model_type
+  vals$calibration$model_type <- model_type
+
   result.choose <-
     choose_normalizer_from_calibration( mods = result$mods,
                                         devis = result$devis,
@@ -96,7 +112,7 @@ observeEvent(input$calc_calib_curve, {
   
   vals$calibration$result.choose <- result.choose 
   
-  calib.name <- names(result$mod)
+  calib.name <- names(result$mods)
   updateSelectInput(session, "check_calib_curve", choices = calib.name)
   
   # Create temporary list for modification
@@ -134,6 +150,8 @@ observeEvent(input$calc_calib_curve, {
   vals$calibration$temp$exclude <- exclude
   vals$calibration$temp$k.i <- result$k
   vals$calibration$temp$deviance <- result$devis   
+
+  vals$calibration$model_type <- result$model_type
   
   selection <- result$devis 
   selection[,] <- FALSE
@@ -146,7 +164,7 @@ observeEvent(input$calc_calib_curve, {
 })
 
 observeEvent(input$calc_concentrations, {
-  withBusyIndicatorServer("calc_concentrations",{
+  withBusyIndicatorServer(session$ns("calc_concentrations"),{
     
 
     # Import
@@ -244,28 +262,72 @@ output$download_peak_concentrations <- downloadHandler(
 make.model <-
   function(){
     data.met <- vals$calibration$keep
+    model_type <- vals$calibration$model_type
+    weight_type <- vals$calibration$weight_type
     k.i <- vals$calibration$k.i
-    #k.i.new <- length(unique(data.met$Concentration))
-    
-    met <- NULL
-    repeatn <- 1
-    while( is.null(met) && repeatn <= 50 && k.i > 0) {
-      print(repeatn)
-      print(k.i)
-      repeatn <- repeatn + 1
-      try(
-        met <- mgcv::gam( Intensity ~ s(Concentration, k = k.i), 
-                          data = data.met, method = "REML")
-      )
-      k.i <- k.i - 1
+
+    calc_dev <- function(y, yhat) {
+      if (all(is.na(yhat))) return(NA_real_)
+      sst <- sum((y - mean(y, na.rm = TRUE))^2, na.rm = TRUE)
+      sse <- sum((y - yhat)^2, na.rm = TRUE)
+      if (sst == 0) return(NA_real_)
+      1 - sse/sst
     }
-    
-    vals$calibration$k.i <- length(met$coefficients)
-    updateNumericInput(session, "smooth_k", value = vals$calibration$k.i)
-    
+
+    get_weights <- function(df, wt_type) {
+      if (wt_type == "none") return(rep(1, nrow(df)))
+      pos <- df$Concentration[df$Concentration > 0]
+      if (length(pos) == 0) return(rep(1, nrow(df)))
+      eps <- min(pos, na.rm = TRUE) / 10
+      denom <- pmax(df$Concentration, eps)
+      if (wt_type == "w1x") return(1/denom)
+      if (wt_type == "w1x2") return(1/(denom^2))
+      rep(1, nrow(df))
+    }
+
+    fit_model <- function(df, k_val) {
+      w <- get_weights(df, weight_type)
+
+      if (model_type == "log_log") {
+        df_fit <- df %>% dplyr::filter(Concentration > 0, Intensity > 0)
+        w <- get_weights(df_fit, weight_type)
+        if (nrow(df_fit) < 3) return(NULL)
+        return(lm(log(Intensity) ~ log(Concentration), data = df_fit, weights = w))
+      }
+
+      if (model_type == "gam") {
+        k_use <- k_val
+        if (is.na(k_use) || k_use <= 0) k_use <- min(10, max(3, length(unique(df$Concentration))))
+        return(mgcv::gam(Intensity ~ s(Concentration, k = k_use), data = df, method = "REML", weights = w))
+      }
+
+      if (model_type == "linear") {
+        return(lm(Intensity ~ Concentration, data = df, weights = w))
+      }
+      if (model_type == "quadratic") {
+        return(lm(Intensity ~ poly(Concentration, 2, raw = TRUE), data = df, weights = w))
+      }
+
+      return(mgcv::gam(Intensity ~ s(Concentration, k = k_val), data = df, method = "REML", weights = w))
+    }
+
+    met <- NULL
+    if (model_type == "gam") {
+      met <- fit_model(data.met, NA)
+    } else {
+      met <- fit_model(data.met, k.i)
+    }
+
     vals$calibration$model <- met
-    summary <- summary(met)
-    vals$calibration$deviance <- summary$dev.expl
+
+    if (model_type == "log_log") {
+      df_fit <- data.met %>% dplyr::filter(Concentration > 0, Intensity > 0)
+      yhat <- exp(predict(met, newdata = df_fit))
+      vals$calibration$deviance <- calc_dev(df_fit$Intensity, yhat)
+    } else {
+      yhat <- fitted(met)
+      vals$calibration$deviance <- calc_dev(data.met$Intensity, yhat)
+    }
     
     # tryCatch({
     # 
@@ -369,8 +431,6 @@ observeEvent(curve.plot(), {
       vals$calibration$temp$selection[input$check_calib_curve, input$choose_is]
     
     vals$calibration$p2 <- c()
-    
-    updateNumericInput(session, "smooth_k", value = vals$calibration$k.i)
   }
 })
 
@@ -391,46 +451,48 @@ observeEvent(smooth_k(), {
 })
 
 p1 <- reactive({
-  
-  
-  event_data("plotly_click", source = "A")
-  
+  plotly::event_data("plotly_selected", source = "A")
 })
 
-observeEvent(p1(),{
-  
-  vals$calibration$p2 <- c(vals$calibration$p2, as.list(p1())$pointNumber)
-  
+output$selection <- renderPrint({
+  sel <- plotly::event_data("plotly_selected", source = "A")
+  if (is.null(sel) || is.null(sel$key) || nrow(sel) == 0) {
+    "Select data points to delete"
+  } else {
+    unique(sel$key)
+  }
 })
-
-output$selection <- renderPrint({ if (length(vals$calibration$p2+1) < 1) 
-                                    { "Select data points to delete" }
-                                  else 
-                                    { vals$calibration$keep$Sample[vals$calibration$p2+1] } 
-                               })
 
 observeEvent(input$delete,{
-  # browser()
-  vals$calibration$keep <- 
-    vals$calibration$keep %>%
-      mutate(delete = ifelse(row_number() %in% c(vals$calibration$p2+1),TRUE,delete)) %>%
-      filter(!delete)
 
-  vals$calibration$exclude <- 
-    anti_join(vals$calibration$keep.ini, vals$calibration$keep)
+  sel <- plotly::event_data("plotly_selected", source = "A")
+  if (is.null(sel) || is.null(sel$key) || nrow(sel) == 0) {
+    showNotification("Select points on the plot (box or lasso) before deleting.", type = "warning")
+    return()
+  }
+
+  selected_samples <- unique(sel$key)
+  selected_samples <- selected_samples[!is.na(selected_samples)]
+  if (length(selected_samples) == 0) {
+    showNotification("No valid points selected.", type = "warning")
+    return()
+  }
+
+  vals$calibration$keep <-
+    vals$calibration$keep %>%
+    mutate(delete = delete | Sample %in% selected_samples) %>%
+    filter(!delete)
+
+  vals$calibration$exclude <-
+    dplyr::anti_join(vals$calibration$keep.ini, vals$calibration$keep, by = "Sample")
   
   make.model()
   update.temp()
   
-  # And clear input?
-  vals$calibration$p2 <- c()
-  
 })
 
 observeEvent(input$clear,{
-  
-  vals$calibration$p2 <- c()
-  
+  plotly::event_data("plotly_selected", source = "A")
 })
 
 observeEvent(input$reset,{
@@ -444,8 +506,6 @@ observeEvent(input$reset,{
 
   # Reset status in temporary
   update.temp()
-  
-  updateNumericInput(session, "smooth_k", value = NA)
   
 })
 
@@ -461,7 +521,7 @@ observeEvent(input$force_select,{
 })
 
 observeEvent(input$save_cali,{
-  withBusyIndicatorServer("save_cali",{
+  withBusyIndicatorServer(session$ns("save_cali"),{
     
     
     vals$calibration$result.modi$data <- 
@@ -502,28 +562,51 @@ output$calib_curve_plotly <- renderPlotly({
     
     data.met <- vals$calibration$keep
     data.met.exclude <- vals$calibration$exclude
-    k.i <- vals$calibration$k.i
     met <- vals$calibration$model
-  
-    pdf(file = NULL) # Mute display of plot
-    pd <- plot(met)[[1]]
-    dev.off()
-    
-    data.plot <- 
-      data.frame( x =   pd$x,
-                  fit = pd$fit,
-                  se =  pd$se) %>%
-      mutate( fit = fit + met$coefficients[["(Intercept)"]],
-              ymin = fit - se,
-              ymax = fit + se)
+    model_type <- vals$calibration$model_type
 
-    
+    if (is.null(data.met) || nrow(data.met) == 0 || is.null(met)) {
+      return(NULL)
+    }
+
+    rng_min <- min(data.met$Concentration, na.rm = TRUE)
+    rng_max <- max(data.met$Concentration, na.rm = TRUE)
+    if (!is.finite(rng_min) || !is.finite(rng_max) || rng_min == rng_max) {
+      return(NULL)
+    }
+
+    xs <- seq(rng_min, rng_max, length.out = 150)
+
+    if (model_type == "gam") {
+      pred <- predict(met, newdata = data.frame(Concentration = xs), se.fit = TRUE, type = "response")
+      data.plot <- data.frame(x = xs,
+                              fit = pred$fit,
+                              se = pred$se.fit) %>%
+        mutate(ymin = fit - se,
+               ymax = fit + se)
+    } else if (model_type == "log_log") {
+      pred <- predict(met, newdata = data.frame(Concentration = xs), se.fit = TRUE)
+      fit_vals <- exp(as.numeric(pred$fit))
+      data.plot <- data.frame(x = xs,
+                              fit = fit_vals,
+                              se = NA_real_,
+                              ymin = NA_real_,
+                              ymax = NA_real_)
+    } else {
+      pred <- predict(met, newdata = data.frame(Concentration = xs), se.fit = TRUE)
+      data.plot <- data.frame(x = xs,
+                              fit = as.numeric(pred$fit),
+                              se = as.numeric(pred$se.fit)) %>%
+        mutate(ymin = fit - se,
+               ymax = fit + se)
+    }
+
     ggplotly(
-      ggplot(data = data.met, aes(x = x, y = fit)) +
-        geom_point(size = 2.5, alpha = 0.5, aes(text = Sample), 
+      ggplot(data = data.met, aes(x = Concentration, y = Intensity)) +
+        geom_point(size = 2.5, alpha = 0.5, aes(text = Sample, key = Sample), 
                    shape = 21, color = colorspace::darken("#0072B2", 0.3), fill = "#0072B2") +        
         geom_line(data = data.plot, aes(x = x, y = fit), color = "#999999", size = 1, alpha = 0.9) + 
-        #geom_ribbon(aes(ymin = ymin, ymax = ymax), alpha = 0.1) + 
+        geom_ribbon(data = data.plot %>% dplyr::filter(!is.na(ymin)), aes(x = x, ymin = ymin, ymax = ymax), alpha = 0.08, inherit.aes = FALSE) +
         geom_point(data = data.met.exclude, aes(x = Concentration, y = Intensity), alpha = 0.3, 
                    shape = 21, fill = NA, color = "black", size = 2.5) +
         labs(x = paste0("Concentration (", input$cont_unit, ")"),
@@ -533,7 +616,8 @@ output$calib_curve_plotly <- renderPlotly({
       type = "scatter",
       mode = "markers",
       source = "A" 
-    )
+    ) %>%
+      plotly::event_register("plotly_selected")
     
     
   }
@@ -544,8 +628,10 @@ output$deviance_table <- renderDataTable({
 
   if (!is.null(vals$calibration$result$data)){
     
-    deviance <-
-      vals$calibration$temp$deviance[input$check_calib_curve, , drop = FALSE]
+    deviance <- vals$calibration$temp$deviance[input$check_calib_curve, , drop = FALSE]
+    if (is.null(deviance) || length(deviance) == 0) {
+      return(NULL)
+    }
     
     if (input$norm.is){
       
@@ -557,12 +643,12 @@ output$deviance_table <- renderDataTable({
       
       deviance <- rbind(deviance, selection)
       
-      deviance.tbl <- 
-        deviance %>%
-        data.table::transpose(keep.names = "IS") %>%
-        rename(Deviance = V1,
-               Selection = V2) %>%
-        arrange(desc(Deviance))
+            deviance.tbl <- 
+         as.data.frame(deviance) %>%
+         data.table::transpose(keep.names = "IS") %>%
+         rename(Deviance = V1,
+           Selection = V2) %>%
+         arrange(desc(Deviance))
         #mutate(Deviance = scales::scientific(Deviance, digits = 3))
       
     } else {
@@ -585,3 +671,6 @@ output$peak_concentrations_table <- renderDataTable({
   datatable(result.short)
 
 })
+  
+})
+}

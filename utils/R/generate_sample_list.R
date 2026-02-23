@@ -1,864 +1,314 @@
-### Usage
-#Output includes a list and a excel file named "sample_list.xlsx"
-# 
-# example <- generate_sample_list( "test/POLAR_Aalborg_sample_list_240515.xlsx",
-#                                   sample.initial = c("sol", "BL", "NIST", "CP", "PO"),
-#                                   sample.cycle = c("sol", "BL", "CP", "PO"),
-#                                   sample.final = c("sol", "BL", "NIST", "CP", "PO"),
-#                                   cycle.size = 200,
-#                                   rand.method = "block", # "none" "complete" "block"
-#                                   plate.x = as.character(1:9),
-#                                   plate.y = c('A', 'B', 'C', 'D', 'E', 'F'),
-#                                   plate.nr = 6,
-#                                   one.vial = c("sol"),
-#                                   plate.separate = c("PO"),
-#                                   nr.subj.per.block = 1,
-#                                   sample.position.fixed = FALSE
-# )
-# # Test
-# template = "test/SIM_sample_list_240515.xlsx"
-# #template = "test/POLAR_Aalborg_sample_list_240515.xlsx"
-# sample.initial = c("sol", "BL", "BL", "NIST", "CP", "PO")
-# sample.cycle = c("BL", "PO")
-# sample.final = c("sol", "BL", "NIST", "CP", "PO")
-# cycle.size = 8
-# rand.method = "block" # "none" "complete" "block
-# plate.x = as.character(1:9)
-# plate.y = c('A', 'B', 'C', 'D', 'E', 'F')
-# plate.nr = 6
-# one.vial = c("sol")
-# plate.separate = c("PO")
-# nr.subj.per.block = 8
-# sample.position.fixed = FALSE
-# number.side = FALSE
-# number.reverse = FALSE
-# within_subject_factor = "SIM_visit"
 #' @title generate_sample_list
 #'
-#' @description Provides an overview table for the time and scope conditions of
-#'     a data set
+#' @description Randomize samples (complete or block-balanced), inject QC blocks, and assign plate positions (letters on rows, numbers on columns).
 #'
-#' @param dat A data set object
-#' @param id Scope (e.g., country codes or individual IDs)
-#' @param time Time (e.g., time periods are given by years, months, ...)
+#' @param template Path to .xlsx template or data.frame containing Name, Project, Method, Date and optional covariates for blocking.
+#' @param block.vars Character vector of column names to balance in block randomization (ignored if missing in the data).
+#' @param rand.method Either "none", "complete" or "block".
+#' @param subject.var Optional column name used to group samples into subject-level blocks before block randomization.
+#' @param subjects.per.block Optional integer; when set, subjects are chunked into blocks of this size, samples are randomized within each block, then blocks are shuffled.
+#' @param sample.initial QC/sample names to place at the beginning (once).
+#' @param sample.cycle QC/sample names inserted every `cycle.size` samples.
+#' @param sample.final QC/sample names appended at the end (once).
+#' @param cycle.size Number of samples between cycle insertions.
+#' @param plate.x Plate column identifiers (default numeric as characters).
+#' @param plate.y Plate row identifiers (letters on the side only).
+#' @param one.vial Character vector of sample names that should appear only once (drop any additional occurrences before placement).
+#' @param plate.separate Character vector of sample names that must be placed on their own plates (after other samples are placed).
+#' @param sample.name.parts Character vector specifying which elements to include (any of Project, Method, Date, Run_N, Name, BioRep, TechRep) in order provided.
+#' @param sample.name.pad Logical; if TRUE, Run_N is zero-padded.
+#' @param sample.name.parts Character vector specifying which elements to include (any of Project, Method, Date, Run_N, Name, BioRep, TechRep) in order provided. Default keeps all.
+#' @param sample.name.pad Logical; if TRUE, Run_N is zero-padded. Default TRUE.
+#' @param project.override Optional character to override Project column for all rows.
+#' @param method.override Optional character to override Method column for all rows.
+#' @param date.override Optional character to override Date column for all rows.
+#' @param seed Optional seed for reproducibility.
 #'
-#' @return A data frame object that contains a summary of a sample that
-#'     can later be converted to a TeX output using \code{overview_print}
-#' @examples
+#' @return List with POS/NEG sample lists, rack layout table, and randomization check table.
 #' @export
 #' @import tidyverse
 
-generate_sample_list <-
-  function( template,
-            sample.initial = c("sol", "BL", "NIST", "CP", "PO"),  # if null, ""
-            sample.cycle = c("sol", "BL", "CP", "PO"),  # if null, ""
-            sample.final = c("sol", "BL", "NIST", "CP", "PO"), # if null, ""
-            cycle.size = 8,
-            rand.method = "none",  # "none" "complete" "block"
-            plate.x = as.character(1:9),
-            plate.y = c('A', 'B', 'C', 'D', 'E', 'F'),
-            plate.nr = 6,
-            one.vial = c("sol"),  # if null, NULL
-            plate.separate = NULL,  # if null, NULL or ""
-            nr.subj.per.block = 0,
-            adjust.thres = 0.5, # blocks contains more than such as 50 % of the groups wouldn't get more imbalanced samples
-            sample.position.fixed = FALSE,
-            number.reverse = FALSE,
-            number.side = FALSE
-){
-
-  if (!is.data.frame(template)){
-
-    input.list <- openxlsx::read.xlsx(template, sheet = 1)
-
-  } else {
-
-    input.list <- template
-
-  }
-
-  group.var <- names(input.list)
-  if (sum(grepl("withinS_", group.var)) > 0){
-    within_subject_factor <- group.var[grepl("withinS_", group.var)]
-  } else {
-    within_subject_factor <- NULL    
+generate_sample_list <- function(
+    template,
+    block.vars = character(0),
+    rand.method = c("none", "complete", "block"),
+    subject.var = NULL,
+    subjects.per.block = NULL,
+    sample.initial = c("sol", "BL", "NIST", "CP", "PO"),
+    sample.cycle = c("sol", "BL", "CP", "PO"),
+    sample.final = c("sol", "BL", "NIST", "CP", "PO"),
+    cycle.size = 8,
+    plate.x = as.character(1:9),
+    plate.y = c("A", "B", "C", "D", "E", "F"),
+    one.vial = character(0),
+    plate.separate = character(0),
+    sample.name.parts = c("Project", "Method", "Date", "Run_N", "Name", "BioRep", "TechRep"),
+    sample.name.pad = TRUE,
+    project.override = NULL,
+    method.override = NULL,
+    date.override = NULL,
+    seed = NULL
+) {
+  rand.method <- match.arg(rand.method)
+  if (!is.null(seed)) set.seed(seed)
+  
+  input.list <- if (!is.data.frame(template)) openxlsx::read.xlsx(template, sheet = 1) else template
+  
+  # Name is always required in the template
+  if (!"Name" %in% names(input.list)) {
+    stop("Missing required column in template: Name")
   }
   
-  group.var <- group.var[!group.var %in% c("Name", "Project", "Method", "Date", "Position")]
-
-  if ( length(group.var) == 0 ){
-      input.list$Group_psudo <- NA
-      group.var <- "Group_psudo"
-  }
-
-  if (!is.null(sample.initial) & !is.list(sample.initial)){
-    block.initial <- data.frame( Name = sample.initial,
-                                 Project = NA,
-                                 Method = NA,
-                                 Date = NA)
-  } else {
-    block.initial <- data.frame( Name = NA,
-                                 Project = NA,
-                                 Method = NA,
-                                 Date = NA)
-  }
-
-  if (!is.null(sample.cycle) & !is.list(sample.cycle)){
-    block.cycle <- data.frame( Name = sample.cycle,
-                               Project = NA,
-                               Method = NA,
-                               Date = NA)
-  } else {
-    block.cycle <- data.frame( Name = NA,
-                                 Project = NA,
-                                 Method = NA,
-                                 Date = NA)
+  # Allow Project/Method/Date to be supplied via overrides when absent in template
+  if (!"Project" %in% names(input.list)) input.list$Project <- NA_character_
+  if (!"Method" %in% names(input.list))  input.list$Method  <- NA_character_
+  if (!"Date" %in% names(input.list))    input.list$Date    <- NA_character_
+  
+  if (!is.null(project.override) && nzchar(project.override)) input.list$Project <- project.override
+  if (!is.null(method.override) && nzchar(method.override))   input.list$Method  <- method.override
+  if (!is.null(date.override) && nzchar(date.override))       input.list$Date    <- date.override
+  
+  missing_cols <- c()
+  if (all(is.na(input.list$Project))) missing_cols <- c(missing_cols, "Project")
+  if (all(is.na(input.list$Method)))  missing_cols <- c(missing_cols, "Method")
+  if (all(is.na(input.list$Date)))    missing_cols <- c(missing_cols, "Date")
+  if (length(missing_cols) > 0) {
+    stop(paste0("Missing required columns in template: ", paste(missing_cols, collapse = ", ")))
   }
   
-  if (!is.null(sample.final) & !is.list(sample.final)){
-    block.final <- data.frame( Name = sample.final,
-                             Project = NA,
-                             Method = NA,
-                             Date = NA)
-  } else {
-    block.final <- data.frame( Name = NA,
-                                 Project = NA,
-                                 Method = NA,
-                                 Date = NA)
+  randomize_complete <- function(df) {
+    df[sample(nrow(df)), , drop = FALSE]
   }
-
-  rand.list <- input.list[, !names(input.list) %in% c("Project", "Method", "Date")]
-  info.list <- input.list[, c("Project", "Method", "Date")]
-
-  if (rand.method == "none") {
-
-    rand.result <- 
-      rand.list %>% 
-      mutate(grp = "None")
+  
+  randomize_block <- function(df, covars) {
+    if (length(covars) == 0 || any(!covars %in% names(df))) return(randomize_complete(df))
     
-    rand.subject.blocks <- data.frame()
-
-  } else if (rand.method == "complete") {
-
-    set.seed(1)
-
-    rand <- block_random( S = rand.list, #[, "Name", drop = FALSE]
-                          group.var = NULL)
-
-    rand.result <- rand$result
-    rand.subject.blocks <- rand$subject.blocks
-
-  } else if (rand.method == "block") {
-
-    set.seed(1)
-    rand.result <- rand.list
-
-    if (is.null(within_subject_factor)){
-      rand <-
-        block_random( S = rand.list,
-                      group.var = group.var,
-                      nr.subj.per.block = nr.subj.per.block,
-                      adjust.thres = adjust.thres)
-    } else {
-      rand <-
-        block_random_subject( S = rand.list,
-                              group.var = group.var,
-                              nr.subj.per.block = nr.subj.per.block,
-                              adjust.thres = adjust.thres,
-                              within_subject_factor = within_subject_factor)
-    }
-
-    rand.result <- rand$result
-    rand.subject.blocks <- rand$subject.blocks
-
-  }
-
-  raw.list <- cbind(Name = rand.result$Name, info.list)
-  cycle.n <- floor( nrow(raw.list) / cycle.size )
-
-  new.list <- block.initial
-  for (i in 1:(cycle.n + 1) ) {
-
-    if (i <= cycle.n) {
-
-      list.i <- raw.list[ c( (cycle.size*(i-1) + 1): (cycle.size*i) ),  ]
-      new.list <- rbind(new.list, list.i, block.cycle)
-
-    } else {
-      
-      if ((cycle.size*(i-1) + 1) <= nrow(raw.list)){
-        list.i <- raw.list[ c( (cycle.size*(i-1) + 1): nrow(raw.list) ),  ]
-        new.list <- rbind(new.list, list.i, block.final)
-      } else {
-        new.list <- rbind(new.list, block.final)
+    strata <- split(df, df[, covars, drop = FALSE], drop = TRUE)
+    strata <- lapply(strata, function(x) x[sample(nrow(x)), , drop = FALSE])
+    
+    out <- vector("list", sum(vapply(strata, nrow, integer(1))))
+    idx <- 1
+    keep <- vapply(strata, nrow, integer(1)) > 0
+    while (any(keep)) {
+      for (s in names(strata)[keep]) {
+        out[[idx]] <- strata[[s]][1, , drop = FALSE]
+        strata[[s]] <- strata[[s]][-1, , drop = FALSE]
+        idx <- idx + 1
       }
-
+      keep <- vapply(strata, nrow, integer(1)) > 0
     }
+    bind_rows(out)
   }
-
-  new.list <-
-    new.list %>%
-      left_join(rand.result, by = "Name") %>%
-      filter(Name != "")
-
-  sample.list <-
-    new.list %>%
-    fill(Project, Method, Date, .direction = "downup") %>%
-    mutate(Run_N = formatC(row_number(), width=3, flag="0")) %>%
+  
+  randomize_subject_blocks <- function(df, covars, subject.var, subjects.per.block) {
+    if (is.null(subject.var) || !subject.var %in% names(df) || all(is.na(df[[subject.var]]))) {
+      return(randomize_block(df, covars))
+    }
+    
+    covars_no_subject <- setdiff(covars, subject.var)
+    subjects <- unique(df[[subject.var]])
+    subjects <- subjects[!is.na(subjects)]
+    if (length(subjects) == 0) return(randomize_block(df, covars_no_subject))
+    
+    subjects <- sample(subjects)
+    
+    if (is.null(subjects.per.block) || subjects.per.block <= 0) {
+      subject_blocks <- list(subjects)
+    } else {
+      subject_blocks <- split(subjects, ceiling(seq_along(subjects) / subjects.per.block))
+    }
+    
+    block_order <- sample(seq_along(subject_blocks))
+    
+    randomized_blocks <- lapply(block_order, function(i) {
+      subj_in_block <- subject_blocks[[i]]
+      block_df <- df[df[[subject.var]] %in% subj_in_block, , drop = FALSE]
+      
+      # Shuffle within subjects, then interleave subjects within the block to mix them
+      strata <- lapply(subj_in_block, function(sid) {
+        sub_df <- block_df[block_df[[subject.var]] == sid, , drop = FALSE]
+        randomize_block(sub_df, covars_no_subject)
+      })
+      names(strata) <- subj_in_block
+      
+      out <- vector("list", sum(vapply(strata, nrow, integer(1))))
+      idx <- 1
+      keep <- vapply(strata, nrow, integer(1)) > 0
+      while (any(keep)) {
+        for (sid in sample(names(strata))) {
+          if (nrow(strata[[sid]]) > 0) {
+            out[[idx]] <- strata[[sid]][1, , drop = FALSE]
+            strata[[sid]] <- strata[[sid]][-1, , drop = FALSE]
+            idx <- idx + 1
+          }
+        }
+        keep <- vapply(strata, nrow, integer(1)) > 0
+      }
+      bind_rows(out)
+    })
+    
+    bind_rows(randomized_blocks)
+  }
+  
+  randomized <- switch(
+    rand.method,
+    none = input.list,
+    complete = randomize_complete(input.list),
+    block = randomize_subject_blocks(input.list, block.vars, subject.var, subjects.per.block)
+  )
+  
+  make_block <- function(names_vec) {
+    if (is.null(names_vec) || length(names_vec) == 0) return(NULL)
+    tibble(
+      Name = names_vec,
+      Project = randomized$Project[1],
+      Method = randomized$Method[1],
+      Date = randomized$Date[1]
+    )
+  }
+  
+  block_initial <- make_block(sample.initial)
+  block_cycle <- make_block(sample.cycle)
+  block_final <- make_block(sample.final)
+  
+  base_runs <- randomized
+  base_runs$grp <- seq_len(nrow(base_runs))
+  
+  segments <- split(base_runs, ceiling(seq_along(base_runs$grp) / cycle.size))
+  assembled <- list()
+  for (i in seq_along(segments)) {
+    assembled[[length(assembled) + 1]] <- segments[[i]]
+    if (i < length(segments) && !is.null(block_cycle)) assembled[[length(assembled) + 1]] <- block_cycle
+  }
+  
+  ordered_df <- bind_rows(block_initial, bind_rows(assembled), block_final) %>%
+    filter(!is.na(Name) & Name != "") %>%
+    mutate(Run_N = formatC(row_number(), width = 3, flag = "0"))
+  
+  positioned <- ordered_df %>%
+    add_plate_position(x = plate.x, y = plate.y, one.vial = one.vial, plate.separate = plate.separate) %>%
     group_by(Name) %>%
-    mutate(count = as.numeric(row_number())) %>%
+    mutate(count = row_number(),
+           bio_rep = if_else(Name %in% one.vial, 1L, count),
+           tech_rep = if_else(Name %in% one.vial, count, 1L)) %>%
     ungroup() %>%
-    add_plate_position( x = plate.x,
-                        y = plate.y,
-                        #one.vial = one.vial,
-                        #plate.separate = plate.separate,
-                        sample.position.fixed = sample.position.fixed) %>%
     rowwise() %>%
-    mutate( bio_rep = case_when( Name %in% one.vial ~ 1,
-                                 TRUE               ~ count ),
-            tech_rep = case_when( Name %in% one.vial ~ count,
-                                  TRUE                       ~ 1 ),
-    Vial = paste0("P", (plate - 1) %% plate.nr + 1, "-", y, "-", x),
-    Vial_impact = paste0((plate - 1) %% plate.nr + 1, "-", ( match( tolower(y), letters) - 1 )*max(as.numeric(plate.x)) + as.numeric(x)),
-    Method_pos = paste0(Method, "p"),
-    Method_neg = paste0(Method, "n"))
-
-  sample.list.pos <-
-    sample.list %>%
-    mutate(Sample_name = paste(Project, Method_pos, Date, Run_N, Name, bio_rep, tech_rep,
-                               sep = "_")) %>%
-    select(Name, Sample_name, Vial, Vial_impact)
-
-  sample.list.neg <-
-    sample.list %>%
-    mutate(Sample_name = paste(Project, Method_neg, Date, Run_N, Name, bio_rep, tech_rep,
-                               sep = "_")) %>%
-    select(Name, Sample_name, Vial, Vial_impact)
-
-  plate.n <- unique(sample.list$plate)
-
-  tbls <- data.frame()
-  for (i in plate.n) {
-    
-    if (number.side){
-      plate.i.sample <-
-        sample.list[sample.list$plate == i, c("Name", "x", "y")] %>%
-        unique() %>%
-        spread(y, Name) %>%
-        arrange(as.numeric(x))
-
-      plate.i <-
-      data.frame(x = plate.x) %>%
-      left_join(plate.i.sample, by = "x", suffix = c("", ""))
-
-      TP.i <- ceiling(i/plate.nr)
-      plate.nr.i <- (i - 1) %% plate.nr + 1
-      col_names <- data.frame(t(c( paste0("TP", TP.i, " / P", plate.nr.i), plate.y )))
-      colnames(col_names) <- c("x", plate.y)
-
-    } else {
-
-      plate.i.sample <-
-        sample.list[sample.list$plate == i, c("Name", "x", "y")] %>%
-        unique() %>%
-        spread(x, Name) %>%
-        rename(x = y)
-
-      # Sort numbers
-      plate.i.colnames <- colnames(plate.i.sample)[-1]
-      cols.n <- sort(as.numeric(plate.i.colnames))
-      ind <- match(cols.n, as.numeric(plate.i.colnames))
-      plate.i.colnames <- plate.i.colnames[ind]
-      plate.i.sample <-
-        plate.i.sample %>%
-        select(x, all_of(plate.i.colnames))
-
-
-      plate.i <-
-        data.frame(x = plate.y) %>%
-        left_join(plate.i.sample, by = "x", suffix = c("", ""))
-
-      TP.i <- ceiling(i/plate.nr)
-      plate.nr.i <- (i - 1) %% plate.nr + 1
-      col_names <- data.frame(t(c( paste0("TP", TP.i, " / P", plate.nr.i), plate.x )))
-      colnames(col_names) <- c("x", plate.x)
-    }
-
-    if (number.reverse){
-      plate.i <-
-        plate.i %>%
-          arrange(desc(row_number()))
-    }
-
-    tbls <- bind_rows(tbls, plate.i) %>%
-      plyr::rbind.fill(col_names) %>%
-      rbind("") %>%
-      replace(is.na(.), "")
-
+    mutate(
+      Vial = paste0("P", plate, "-", y, "-", x),
+      Vial_impact = paste0(
+        plate,
+        "-",
+        (match(tolower(y), letters) - 1) * max(as.numeric(plate.x)) + as.numeric(x)
+      ),
+      Method_pos = paste0(Method, "p"),
+      Method_neg = paste0(Method, "n")
+    ) %>%
+    ungroup()
+  
+  build_sample_name <- function(df, parts, method_col, pad_run) {
+    valid <- c("Project", "Method", "Date", "Run_N", "Name", "BioRep", "TechRep")
+    parts <- parts[parts %in% valid]
+    if (length(parts) == 0) parts <- valid
+    run_val <- if (pad_run) df$Run_N else as.character(as.integer(df$Run_N))
+    tokens <- list(Project = df$Project,
+                   Method = df[[method_col]],
+                   Date = df$Date,
+                   Run_N = run_val,
+                   Name = df$Name,
+                   BioRep = as.character(df$bio_rep),
+                   TechRep = as.character(df$tech_rep))
+    paste(vapply(parts, function(p) as.character(tokens[[p]]), character(1)), collapse = "_")
   }
-
-  rand.check <-
-    sample.list[, "Name", drop = FALSE] %>%
-      left_join(rand.result, by = "Name")
-
-  result <- list(sample.list.pos = sample.list.pos,
-                 sample.list.neg = sample.list.neg,
-                 rack.position = tbls,
-                 rand.check = rand.check,
-                 rand.subject.blocks = rand.subject.blocks
-                )
-
-  # xlsx::write.xlsx( sample.list.pos,
-  #                   file = "Sample_list.xlsx",
-  #                   sheetName = "Sample_list_POS")
-  #
-  # xlsx::write.xlsx( sample.list.neg,
-  #                   file = "Sample_list.xlsx",
-  #                   sheetName = "Sample_list_NEG",
-  #                   append = TRUE)
-  #
-  # xlsx::write.xlsx( as.data.frame(tbls),
-  #                   file = "Sample_list.xlsx",
-  #                   sheetName = "Rack_position",
-  #                   col.names = FALSE,
-  #                   row.names = FALSE,
-  #                   append = TRUE)
-
-  return(result)
+  
+  sample.list.pos <- positioned %>%
+    rowwise() %>%
+    mutate(Sample_name = build_sample_name(cur_data(), sample.name.parts, "Method_pos", sample.name.pad)) %>%
+    ungroup() %>%
+    select(Name, Sample_name, Vial, Vial_impact, Run_N) %>%
+    arrange(as.integer(Run_N)) %>%
+    select(-Run_N)
+  
+  sample.list.neg <- positioned %>%
+    rowwise() %>%
+    mutate(Sample_name = build_sample_name(cur_data(), sample.name.parts, "Method_neg", sample.name.pad)) %>%
+    ungroup() %>%
+    select(Name, Sample_name, Vial, Vial_impact, Run_N) %>%
+    arrange(as.integer(Run_N)) %>%
+    select(-Run_N)
+  
+  build_plate_table <- function(df, plate_id) {
+    plate_rows <- df %>% filter(plate == plate_id) %>% select(Name, x, y) %>% distinct()
+    grid <- expand_grid(y = plate.y, x = plate.x) %>% left_join(plate_rows, by = c("x", "y"))
+    tidyr::pivot_wider(grid, names_from = x, values_from = Name)
+  }
+  
+  plate_tables <- lapply(sort(unique(positioned$plate)), function(pid) build_plate_table(positioned, pid))
+  rack.position <- bind_rows(plate_tables, .id = "plate")
+  
+  rand.check <- positioned %>% select(Name, all_of(block.vars), tidyselect::any_of(subject.var))
+  
+  list(
+    sample.list.pos = sample.list.pos,
+    sample.list.neg = sample.list.neg,
+    rack.position = rack.position,
+    rand.check = rand.check
+  )
 }
 
-#' @title block_random
-#'
-#' @description Provides an overview table for the time and scope conditions of
-#'     a data set
-#'
-#' @param dat A data set object
-#' @param id Scope (e.g., country codes or individual IDs)
-#' @param time Time (e.g., time periods are given by years, months, ...)
-#'
-#' @return A data frame object that contains a summary of a sample that
-#'     can later be converted to a TeX output using \code{overview_print}
-#' @examples
-#'
-block_random <- function( S,
-                          group.var = NULL,
-                          nr.subj.per.block = 0,
-                          adjust.thres = 0.5){
-
-  raw <- S
-
-  # Create blocks of subjects
-  if ("Subject" %in% group.var){
-
-    grp.var <- group.var[group.var != "Subject"]
-
-    if (length(grp.var) > 1){
-      raw <-
-        raw %>%
-        mutate( grp = apply(raw[, grp.var], 1, paste, collapse = "_")
-        )
-    } else if (length(grp.var) == 1){
-      raw <-
-        raw %>%
-        mutate( grp = get(grp.var) )
-    } else {
-      raw <-
-        raw %>%
-        mutate( grp = "None" )      
-    }
-
-    # Split into groups
-    subject.grps <-
-      lapply( unique(raw[, "grp"]),
-              function(x){ grp.subj <- unique(raw[raw[, "grp"] == x, "Subject"]);
-                           grp.subj[sample(length(grp.subj))]}
-      )
-
-    # Create blocks of subjects
-    n <- max(lengths(subject.grps))
-    m <- length(subject.grps)
-
-    if (nr.subj.per.block == 0){
-
-      nr.subj.per.block <- m
-
-    } else {
-
-      rem <- nr.subj.per.block %% m == 0
-
-      if (rem == FALSE) {
-
-        text <- paste0("Number of the subject per unit should be the multiple of ", m)
-        stop(text)
-
-      }
-    }
-
-    subject.blocks <-
-      base::Reduce(rbind, lapply(1:n,
-                                 function(i){base::Reduce(rbind, lapply(1:m,
-                                                                        function(j){
-                                                                          if (i <= length(subject.grps[[j]]))
-                                                                            subject.grps[[j]][i]
-                                                                          else{
-                                                                            z <- subject.grps[[j]][1]
-                                                                            z[1] <- NA
-                                                                            z[1]
-                                                                          }
-                                                                        }))}))
-
-    suppressWarnings(length(subject.blocks) <- prod(dim(matrix( subject.blocks,
-                                               ncol = nr.subj.per.block))) )
-
-    subject.blocks <- matrix( subject.blocks,
-                              ncol = nr.subj.per.block,
-                              byrow = TRUE)
-
-    # Adjust for unbalanced design
-
-    # block.length <- apply(subject.blocks, 1, function(x){ length(x[!is.na(x)]) })
-    # 
-    # block.long <- subject.blocks[block.length > nr.subj.per.block*adjust.thres, ]
-    # block.long.n <- nrow(block.long)
-    # 
-    # block.short <- subject.blocks[block.length <= nr.subj.per.block*adjust.thres, , drop = FALSE]
-    # block.short.length <- block.length[block.length <= nr.subj.per.block*adjust.thres]
-    # 
-    # block.short <- block.short[sort(block.short.length, index.return = TRUE)$ix, , drop = FALSE]
-    # 
-    # block.short.grouped <-
-    #   lapply(split(block.short, (seq_along(1:nrow(block.short)) - 1) %% block.long.n + 1),
-    #          function(x){ data.frame(matrix(x, nrow = 1)) } )
-    # 
-    # block.short.combined <-
-    #   data.table::rbindlist(block.short.grouped, fill = TRUE)
-    # 
-    # nrow.diff <- block.long.n - nrow(block.short.combined)
-    # if (nrow.diff > 0){
-    #   fill.lines <- data.frame(matrix(nrow = nrow.diff, ncol = ncol(block.short.combined)))
-    #   block.short.combined <- rbind(block.short.combined, fill.lines)
-    # }
-    # 
-    # subject.blocks <- cbind(block.long, block.short.combined)
-
-  } else{
-
-    raw$Subject <- rep("S0", nrow(raw))
-
-    subject.blocks <- matrix(rep("S0", nrow(raw)), nrow = 1)
-
-  }
-
-
-  # Randomize within each block
-
-  rand.result <- data.frame()
-  for (i in 1: nrow(subject.blocks)){
-
-    rand.i <- raw[raw$Subject %in% subject.blocks[i, ], ]
-
-    grp.var <- group.var[group.var != "Subject"]
-
-    if (length(grp.var) > 1){
-      rand.i <-
-        rand.i %>%
-        mutate( grp = apply(rand.i[, grp.var], 1, paste, collapse = "_")
-        )
-    } else if (length(grp.var) == 1){
-      rand.i <-
-        rand.i %>%
-        mutate( grp = grp.var )
-    } else {
-      rand.i <-
-        rand.i %>%
-        mutate( grp = "None" )
-    }
-
-    # Split into groups
-    rand.grps <-
-      lapply( unique(rand.i[, "grp"]),
-              function(x){ grp.subj <- unique(rand.i[rand.i[, "grp"] == x, ]);
-              grp.subj[sample(nrow(grp.subj)), ]}
-      )
-
-    # Randomization
-    n <- max( sapply(rand.grps,nrow) )
-    m <- length(rand.grps)
-
-    rand.blocks <-
-      base::Reduce(rbind, lapply(1:n,
-                                 function(i){base::Reduce(rbind, lapply(1:m,
-                                                                        function(j){
-                                                                          if (i <= nrow(rand.grps[[j]]))
-                                                                            rand.grps[[j]][i, ]
-                                                                          else{
-                                                                            z <- rand.grps[[j]][1, ]
-                                                                            z[1, ] <- NA
-                                                                            z[1, ]
-                                                                          }
-                                                                        }))[sample(m), ]}))
-
-
-
-
-    rand.result <- rbind(rand.result, rand.blocks)
-
-  }
-
-  result <- list()
-  result$result <-
-    rand.result %>%
-      filter(!is.na(Name))
-
-  result$subject.blocks <- subject.blocks
-
-  return(result)
-}
-
-#' @title block_random_subject
-#'
-#' @description Provides an overview table for the time and scope conditions of
-#'     a data set
-#'
-#' @param dat A data set object
-#' @param id Scope (e.g., country codes or individual IDs)
-#' @param time Time (e.g., time periods are given by years, months, ...)
-#'
-#' @return A data frame object that contains a summary of a sample that
-#'     can later be converted to a TeX output using \code{overview_print}
-#' @examples
-#'
-block_random_subject <- function( S,
-                          group.var = NULL,
-                          nr.subj.per.block = 0,
-                          adjust.thres = 0.5,
-                          within_subject_factor = NULL){
-  
-  raw <- S
-  
-  # Create blocks of subjects
-  if ("Subject" %in% group.var){
-    
-    grp.var <- group.var[!group.var %in% c("Subject", within_subject_factor)]
-    
-    if (length(grp.var) > 1){
-      raw <-
-        raw %>%
-        mutate( grp = apply(raw[, grp.var], 1, paste, collapse = "_")
-        )
-    } else if (length(grp.var) == 1){
-      raw <-
-        raw %>%
-        mutate( grp = get(grp.var) )
-    } else {
-      raw <-
-        raw %>%
-        mutate( grp = "None" )      
-    }
-    
-    # Split into groups
-    subject.grps <-
-      lapply( unique(raw[, "grp"]),
-              function(x){ grp.subj <- unique(raw[raw[, "grp"] == x, "Subject"]);
-              grp.subj[sample(length(grp.subj))]}
-      )
-    
-    # Create blocks of subjects
-    n <- max(lengths(subject.grps))
-    m <- length(subject.grps)
-    
-    if (nr.subj.per.block == 0){
-      
-      nr.subj.per.block <- m
-      
-    } else {
-      
-      rem <- nr.subj.per.block %% m == 0
-      
-      if (rem == FALSE) {
-        
-        text <- paste0("Number of the subject per unit should be the multiple of ", m)
-        stop(text)
-        
-      }
-    }
-    
-    subject.blocks <-
-      base::Reduce(rbind, lapply(1:n,
-                                 function(i){base::Reduce(rbind, lapply(1:m,
-                                                                        function(j){
-                                                                          if (i <= length(subject.grps[[j]]))
-                                                                            subject.grps[[j]][i]
-                                                                          else{
-                                                                            z <- subject.grps[[j]][1]
-                                                                            z[1] <- NA
-                                                                            z[1]
-                                                                          }
-                                                                        }))}))
-    
-    suppressWarnings(length(subject.blocks) <- prod(dim(matrix( subject.blocks,
-                                                                ncol = nr.subj.per.block))) )
-    
-    subject.blocks <- matrix( subject.blocks,
-                              ncol = nr.subj.per.block,
-                              byrow = TRUE)
-    
-    # Adjust for unbalanced design
-    
-    # block.length <- apply(subject.blocks, 1, function(x){ length(x[!is.na(x)]) })
-    # 
-    # block.long <- subject.blocks[block.length > nr.subj.per.block*adjust.thres, , drop = FALSE]
-    # block.long.n <- nrow(block.long)
-    # 
-    # block.short <- subject.blocks[block.length <= nr.subj.per.block*adjust.thres, , drop = FALSE]
-    # block.short.length <- block.length[block.length <= nr.subj.per.block*adjust.thres]
-    # 
-    # block.short <- block.short[sort(block.short.length, index.return = TRUE)$ix, , drop = FALSE]
-    # 
-    # block.short.grouped <-
-    #   lapply(split(block.short, (seq_along(1:nrow(block.short)) - 1) %% block.long.n + 1),
-    #          function(x){ data.frame(matrix(x, nrow = 1)) } )
-    # 
-    # block.short.combined <-
-    #   data.table::rbindlist(block.short.grouped, fill = TRUE)
-    # 
-    # nrow.diff <- block.long.n - nrow(block.short.combined)
-    # if (nrow.diff > 0){
-    #   fill.lines <- data.frame(matrix(nrow = nrow.diff, ncol = ncol(block.short.combined)))
-    #   block.short.combined <- rbind(block.short.combined, fill.lines)
-    # }
-    # 
-    # subject.blocks <- cbind(block.long, block.short.combined)
-    
-  } else{
-    
-    raw$Subject <- rep("S0", nrow(raw))
-    
-    subject.blocks <- matrix(rep("S0", nrow(raw)), nrow = 1)
-    
-  }
-  
-  
-  # Randomize within each block
-  
-  rand.result <- data.frame()
-  for (i in 1: nrow(subject.blocks)){
-    
-    rand.i <- raw[raw$Subject %in% subject.blocks[i, ], ]
-    
-    grp.var <- group.var[group.var != "Subject"]
-    
-    if (length(grp.var) > 1){
-      rand.i <-
-        rand.i %>%
-        mutate( grp = apply(rand.i[, grp.var], 1, paste, collapse = "_")
-        )
-    } else if (length(grp.var) == 1){
-      rand.i <-
-        rand.i %>%
-        mutate( grp = get(grp.var) )
-    } else {
-      rand.i <-
-        rand.i %>%
-        mutate( grp = "None" )
-    }
-    
-    # Split into groups
-    rand.grps <-
-      lapply( unique(rand.i[, "grp"]),
-              function(x){ grp.subj <- unique(rand.i[rand.i[, "grp"] == x, ]);
-              grp.subj[sample(nrow(grp.subj)), ]}
-      )
-    
-    # Randomization
-    n <- max( sapply(rand.grps,nrow) )
-    m <- length(rand.grps)
-    
-    rand.blocks <-
-      base::Reduce(rbind, lapply(1:n,
-                                 function(i){base::Reduce(rbind, lapply(1:m,
-                                                                        function(j){
-                                                                          if (i <= nrow(rand.grps[[j]]))
-                                                                            rand.grps[[j]][i, ]
-                                                                          else{
-                                                                            z <- rand.grps[[j]][1, ]
-                                                                            z[1, ] <- NA
-                                                                            z[1, ]
-                                                                          }
-                                                                        }))[sample(m), ]}))
-    
-    
-    
-    
-    rand.result <- rbind(rand.result, rand.blocks)
-    
-  }
-  
-  result <- list()
-  result$result <-
-    rand.result %>%
-    filter(!is.na(Name))
-  
-  result$subject.blocks <- subject.blocks
-  
-  return(result)
-}
-
-#' @title add_plate_position
-#'
-#' @description Provides an overview table for the time and scope conditions of
-#'     a data set
-#'
-#' @param dat A data set object
-#' @param id Scope (e.g., country codes or individual IDs)
-#' @param time Time (e.g., time periods are given by years, months, ...)
-#'
-#' @return A data frame object that contains a summary of a sample that
-#'     can later be converted to a TeX output using \code{overview_print}
-#' @examples
-#'
 add_plate_position <- function(S,
                                x = as.character(1:9),
-                               y = c('A', 'B', 'C', 'D', 'E', 'F'),
-                               plate = 1:10000,
-                               #one.vial = c("sol"),
-                               #plate.separate = NULL,
-                               sample.position.fixed = FALSE){
-
+                               y = c("A", "B", "C", "D", "E", "F"),
+                               one.vial = character(0),
+                               plate.separate = character(0)) {
+  
   stopifnot(is.data.frame(S))
-
-  plate.position <- length(x) * length(y)
-  one.vial.n <- length(one.vial)
-
-  if (plate.position * length(plate) < nrow(S)){
-    stop("Not enough plates!")
+  if (!"Name" %in% names(S)) {
+    stop("add_plate_position: required column 'Name' not found in input")
   }
-
-  if (sample.position.fixed == TRUE & !"Position" %in% names(S)){
-    stop("Fixed position need to be provided!")
+  
+  assign_positions <- function(df, start_plate = 1) {
+    if (nrow(df) == 0) return(df)
+    plate.position <- length(x) * length(y)
+    df$run <- seq_len(nrow(df))
+    df$x <- x[((df$run - 1) %% length(x)) + 1]
+    df$y <- y[(floor((df$run - 1) / length(x)) %% length(y)) + 1]
+    df$plate <- start_plate + floor((df$run - 1) / plate.position)
+    df$run <- NULL
+    df
   }
-
-  # if (sample.position.fixed == TRUE){
-  # 
-  #   S.others <-
-  #     S[ !S$Name %in% c(one.vial, plate.separate), ] %>%
-  #       filter(is.na(Position))
-  # 
-  # } else {
-  # 
-  #   S.others <-
-  #     S[ !S$Name %in% c(one.vial, plate.separate), ]
-  # 
-  # }
-
-  S.others <- 
-    S %>% 
-    filter(!is.na(grp))
   
-  # S.others <-
-  #   S.others %>%
-  #   mutate( run = row_number())
-  # 
-  # if (nrow(S.others) > 0){
-  #   plate.n <- floor(max(S.others$run) / plate.position) + 1
-  # } else {
-  #   plate.n <- 1
-  # }
-
-  # one.vial only shows up once in each plate, take the first in each plate
-  # S.one.vial <-
-  #   S[ S$Name %in% one.vial, ] %>%
-  #   group_by(Name) %>%
-  #   filter(row_number() == 1) %>%
-  #   slice(rep(1:n(), each = plate.n)) %>%
-  #   mutate( run = match(Name, one.vial) + (row_number() - 1)*plate.position ) %>%
-  #   ungroup()
-  # 
-  # S.all <-
-  #   rbind(S.one.vial, S.others) %>%
-  #   arrange(run)
-
-  # plate.separate are arranged together in single plate, take out to put in the end
-  # S.separate <-
-  #   S[S$Name %in% plate.separate, ] %>%
-  #   mutate(run = row_number())
+  # one.vial must live on plate.separate; one.vial reuses position, others do not
+  plate_separate_all <- union(plate.separate, one.vial)
   
-  S.separate <-
-    S %>%
-    filter(is.na(grp))
-
-  S.all <- 
-    rbind(S.others, S.separate) %>% 
-    mutate(run = row_number())
+  main_df <- S[!(S$Name %in% plate_separate_all), , drop = FALSE]
+  sep_df  <- S[S$Name %in% plate_separate_all, , drop = FALSE]
   
-  # Add plate position
-  S.all$x <- x[((S.all$run - 1) %% length(x)) + 1]
-  S.all$y <- y[(floor((S.all$run - 1) / length(x)) %% length(y))  + 1]
-  S.all$plate <- plate[floor((S.all$run - 1 ) / plate.position) + 1]
-
-  # Add plate position for plate.separate
-  # S.separate$x <- x[((S.separate$run - 1) %% length(x)) + 1]
-  # S.separate$y <- y[(floor((S.separate$run - 1) / length(x)) %% length(y))  + 1]
-  # S.separate$plate <- plate[floor((S.separate$run - 1 ) / plate.position) + 1 + max(S.all$plate)]
-
-  # Put one.vial, plate.separate into the main list
-  # S.others.position <-
-  #   S.all[ !S.all$Name %in% one.vial, ] %>%
-  #   select(-run)
-  # 
-  # S.one.vial <-
-  #   S[ S$Name %in% one.vial, ]
-  # 
-  # S.one.vial.position <-
-  #   S.all[ S.all$Name %in% one.vial, ]
-  # 
-  # S.position <-
-  #   bind_rows(S.one.vial, S.others.position) %>%
-  #   arrange(Run_N) %>%
-  #   fill(plate, .direction = "downup") %>%
-  #   left_join(S.one.vial.position[, c("Name", "x", "y", "plate")], by = c("Name", "plate"), suffix = c("", ".2")) %>%
-  #   mutate( x = if_else( is.na(x), x.2, x),
-  #           y = if_else( is.na(y), y.2, y)) %>%
-  #   select(-x.2, -y.2) %>%
-  #   bind_rows(S.separate) %>%
-  #   arrange(Run_N)
-
-  S.position <- 
-    S.all %>%
-    select(-run) %>%
-    arrange(Run_N) 
+  main_pos <- assign_positions(main_df, start_plate = 1)
+  next_plate <- if (nrow(main_pos) == 0) 1 else max(main_pos$plate) + 1
+  
+  # For plate_separate: assign positions per row; for one.vial: assign once per Name and reuse
+  if (nrow(sep_df) > 0) {
+    sep_df$.row_id <- seq_len(nrow(sep_df))
+    # Build assignment source: first occurrence for one.vial, all rows for others
+    sep_assign_src <- rbind(
+      sep_df[!(sep_df$Name %in% one.vial), , drop = FALSE],
+      sep_df[sep_df$Name %in% one.vial & !duplicated(sep_df$Name), , drop = FALSE]
+    )
+    sep_assign <- assign_positions(sep_assign_src, start_plate = next_plate)
     
-  if (sample.position.fixed == TRUE){
-
-    if (nrow(S.position == 0)){
-      
-    } else {
-      plate.max <- S.position$plate
-    }
-    
-    
-    S.fixed <-
-      S[!is.na(S$Position), ]
-    
-    S.fixed.plate.n <- 
-      S.fixed %>%
-      rowwise() %>%
-      mutate(plate = as.numeric(
-        gsub( "[^0-9]", "",
-              strsplit(Position, "-")[[1]][1])
-      )) %>% 
-      pull(plate) %>% 
-      max()
-    
-    S.position <-
-      S.position %>%
-      mutate( plate = plate + S.fixed.plate.n )
-    
-    S.position <-
-      bind_rows(S.fixed, S.position) %>%
-      arrange(Run_N)
-
+    sep_pos <- rbind(
+      merge(sep_df[!(sep_df$Name %in% one.vial), , drop = FALSE],
+            sep_assign[!(sep_assign$Name %in% one.vial), c(".row_id", "x", "y", "plate")],
+            by = ".row_id", all.x = TRUE, sort = FALSE),
+      merge(sep_df[sep_df$Name %in% one.vial, , drop = FALSE],
+            sep_assign[sep_assign$Name %in% one.vial, c("Name", "x", "y", "plate")],
+            by = "Name", all.x = TRUE, sort = FALSE)
+    )
+    sep_pos$.row_id <- NULL
+  } else {
+    sep_pos <- sep_df
   }
-
-  return(S.position)
+  
+  out <- rbind(main_pos, sep_pos)
+  out[order(out$plate, out$y, out$x), , drop = FALSE]
 }
